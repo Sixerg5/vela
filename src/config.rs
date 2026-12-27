@@ -55,19 +55,29 @@ pub fn push_recent(path: &Path) {
 }
 
 fn launch_bin() -> Option<PathBuf> {
-    if let Some(appimage) = std::env::var_os("APPIMAGE") {
-        let path = PathBuf::from(appimage);
-        if path.is_file() {
-            return Some(path);
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    durable_launch_path(appimage.as_deref(), exe.as_deref())
+}
+
+fn durable_launch_path(appimage: Option<&Path>, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = appimage {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        // Child processes inherit APPIMAGE. Ignore another app's AppImage, such as kfiles.
+        if path.is_file() && name.contains("vela") {
+            return Some(path.to_path_buf());
         }
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = exe?;
     let text = exe.to_string_lossy();
     // AppImage mounts live under /tmp/.mount_* and disappear when the app exits.
     if text.contains("/.mount_") || text.starts_with("/tmp/.mount_") {
         return None;
     }
-    Some(exe)
+    Some(exe.to_path_buf())
 }
 
 fn quote_exec(path: &Path) -> String {
@@ -95,4 +105,33 @@ pub fn install_desktop_entry() {
     );
     let _ = fs::write(dir.join("vela.desktop"), desktop);
     let _ = fs::remove_file(dir.join("gwenview-rs.desktop"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_ignores_foreign_appimage_and_mount_paths() {
+        let dir = std::env::temp_dir().join(format!("vela-launch-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let vela = dir.join("vela-x86_64-beta.AppImage");
+        let other = dir.join("kfiles-x86_64-alpha.AppImage");
+        fs::write(&vela, b"vela").unwrap();
+        fs::write(&other, b"kfiles").unwrap();
+        let mounted = Path::new("/tmp/.mount_vela-abc/usr/bin/vela");
+        let local = Path::new("/home/six/Downloads/gwenview-rs/target/release/vela");
+
+        assert_eq!(
+            durable_launch_path(Some(&vela), Some(mounted)).as_deref(),
+            Some(vela.as_path())
+        );
+        assert_eq!(durable_launch_path(Some(&other), Some(mounted)), None);
+        assert_eq!(durable_launch_path(None, Some(mounted)), None);
+        assert_eq!(
+            durable_launch_path(None, Some(local)).as_deref(),
+            Some(local)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

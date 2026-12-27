@@ -196,14 +196,7 @@ impl Viewer {
                 cx.listener(|this, _, _, cx| this.go_browse(cx)),
             ))
             .child(labeled_btn("view", icons::IMAGE, "View", self.mode == Mode::View).on_click(
-                cx.listener(|this, _, _, cx| {
-                    if !this.media.is_empty() {
-                        this.mode = Mode::View;
-                        this.side_tab = SideTab::Ops;
-                        this.sidebar = true;
-                        this.show_current(cx);
-                    }
-                }),
+                cx.listener(|this, _, _, cx| this.enter_view(cx)),
             ))
             .child(div().w(px(1.)).h(px(18.)).bg(rgb(LINE)).mx_1())
             .child(icon_btn("prev", icons::PREV, false).on_click(cx.listener(|this, _, _, cx| this.go(-1, cx))))
@@ -1224,9 +1217,7 @@ impl Viewer {
                     .external_drag_payload(file_drag_payload)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.slideshow = false;
-                        this.index = i;
-                        this.show_current(cx);
-                        cx.notify();
+                        this.jump_to(i, cx);
                     }))
             }))
     }
@@ -1666,17 +1657,28 @@ impl Viewer {
                             DialogKind::Rename => "Rename",
                             DialogKind::NewFolder => "New folder",
                             DialogKind::SaveAs => "Save as",
+                            DialogKind::Unsaved => "Unsaved changes",
                         }))
-                        .child(
-                            field("dlg-a", match dialog.kind {
-                                DialogKind::Resize => "Width",
-                                _ => "Value",
-                            }, &dialog.a, field_ix == 0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dialog_field = 0;
-                                cx.notify();
-                            })),
-                        )
+                        .when(dialog.kind == DialogKind::Unsaved, |d| {
+                            d.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(DIM))
+                                    .child("This picture has edits that are not saved."),
+                            )
+                        })
+                        .when(dialog.kind != DialogKind::Unsaved, |d| {
+                            d.child(
+                                field("dlg-a", match dialog.kind {
+                                    DialogKind::Resize => "Width",
+                                    _ => "Value",
+                                }, &dialog.a, field_ix == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dialog_field = 0;
+                                    cx.notify();
+                                })),
+                            )
+                        })
                         .when(dialog.kind == DialogKind::Resize, |d| {
                             d.child(
                                 field("dlg-b", "Height", &dialog.b, field_ix == 1).on_click(
@@ -1692,16 +1694,27 @@ impl Viewer {
                                 .flex()
                                 .gap_2()
                                 .child(
-                                    chip("dlg-ok", "Apply")
-                                        .bg(rgb(ACCENT_SOFT))
-                                        .text_color(rgb(ACCENT))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.apply_dialog(cx)
-                                        })),
+                                    chip(
+                                        "dlg-ok",
+                                        if dialog.kind == DialogKind::Unsaved {
+                                            "Save"
+                                        } else {
+                                            "Apply"
+                                        },
+                                    )
+                                    .bg(rgb(ACCENT_SOFT))
+                                    .text_color(rgb(ACCENT))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_dialog(cx)
+                                    })),
                                 )
+                                .when(dialog.kind == DialogKind::Unsaved, |d| {
+                                    d.child(chip("dlg-discard", "Discard").on_click(
+                                        cx.listener(|this, _, _, cx| this.discard_unsaved(cx)),
+                                    ))
+                                })
                                 .child(chip("dlg-x", "Cancel").on_click(cx.listener(|this, _, _, cx| {
-                                    this.dialog = None;
-                                    cx.notify();
+                                    this.cancel_dialog(cx);
                                 }))),
                         )
                         .with_animation(
@@ -1795,7 +1808,7 @@ impl Render for Viewer {
         }
 
         let mut mid = div().flex_1().flex().min_h_0().min_w_0().overflow_hidden();
-        if self.sidebar && self.mode != Mode::Start && !self.fullscreen {
+        if self.sidebar && !self.fullscreen {
             mid = mid.child(self.sidebar(cx));
         }
         mid = mid.child(body);
@@ -1821,10 +1834,7 @@ impl Viewer {
 
         if self.dialog.is_some() {
             match key {
-                "escape" => {
-                    self.dialog = None;
-                    cx.notify();
-                }
+                "escape" => self.cancel_dialog(cx),
                 "enter" => self.apply_dialog(cx),
                 "tab" => {
                     self.dialog_field = (self.dialog_field + 1) % 3;
@@ -1885,7 +1895,7 @@ impl Viewer {
                                 text: self.pending_text.clone(),
                             });
                             self.pending_text.clear();
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                     }
                     cx.notify();
@@ -1995,16 +2005,15 @@ impl Viewer {
                 if self.mode == Mode::Browse {
                     self.move_browse(-100000, 0, cx);
                 } else {
-                    self.index = 0;
-                    self.show_current(cx);
+                    self.jump_to(0, cx);
                 }
             }
             "end" => {
                 if self.mode == Mode::Browse {
                     self.move_browse(100000, 0, cx);
                 } else if !self.media.is_empty() {
-                    self.index = self.media.len() - 1;
-                    self.show_current(cx);
+                    let last = self.media.len() - 1;
+                    self.jump_to(last, cx);
                 }
             }
             "=" | "+" if ctrl => self.zoom_by(1.15, cx),

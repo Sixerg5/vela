@@ -49,7 +49,7 @@ Thumbnails use the shared `~/.cache/thumbnails` cache, also used by Dolphin and 
 
 ## Edit
 
-Operations match Gwenview: rotate left, rotate right, mirror, flip, resize, crop, and annotate. Edits stay unsaved until Ctrl+S. Ctrl+Z undoes.
+Operations match Gwenview: rotate left, rotate right, mirror, flip, resize, crop, and annotate. Edits stay unsaved until Ctrl+S. Ctrl+Z undoes. Leaving a picture with unsaved edits asks to save, discard, or cancel. Save writes a temporary file first, then replaces the picture, so a failed save leaves the original intact.
 
 ## Keys
 

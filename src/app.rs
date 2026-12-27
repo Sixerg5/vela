@@ -71,6 +71,14 @@ pub enum DialogKind {
     Rename,
     NewFolder,
     SaveAs,
+    Unsaved,
+}
+
+#[derive(Clone)]
+enum PendingLeave {
+    Show(usize),
+    Open(PathBuf),
+    Start,
 }
 
 #[derive(Clone)]
@@ -115,6 +123,8 @@ pub struct Viewer {
     pub info: Info,
     pub recents: Vec<PathBuf>,
     pub dirty: bool,
+    edit_path: Option<PathBuf>,
+    pending_leave: Option<PendingLeave>,
     pub working: Option<DynamicImage>,
     pub undo: Vec<DynamicImage>,
     pub redo: Vec<DynamicImage>,
@@ -183,7 +193,7 @@ impl Viewer {
             loading: HashSet::new(),
             zoom: Zoom::Fit,
             pan: (0.0, 0.0),
-            sidebar: true,
+            sidebar: false,
             side_tab: SideTab::Ops,
             filmstrip: false,
             film_scroll: ScrollHandle::new(),
@@ -191,6 +201,8 @@ impl Viewer {
             info: Info::default(),
             recents: config::load_recents(),
             dirty: false,
+            edit_path: None,
+            pending_leave: None,
             working: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -236,9 +248,12 @@ impl Viewer {
             anno_kind: AnnoKind::Arrow,
             pending_text: String::new(),
         };
-        this.expand_folder(folder::pictures_dir());
+        this.reveal_folder(&folder::pictures_dir());
         if let Some(first) = paths.first() {
             this.open_path(first, cx);
+        } else {
+            let folder = this.folder.clone();
+            this.reveal_folder(&folder);
         }
         this.start_ticker(cx);
         this
@@ -299,12 +314,27 @@ impl Viewer {
 
     pub fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if self.dirty && !self.same_edit(&path) {
+            self.ask_unsaved(PendingLeave::Open(path), cx);
+            return;
+        }
+        self.open_path_now(&path, cx);
+    }
+
+    fn open_path_now(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if path.is_dir() {
             self.load_folder(&path, cx);
             self.mode = Mode::Browse;
             self.side_tab = SideTab::Ops;
-            self.sidebar = true;
         } else if path.is_file() {
+            if self.dirty && self.same_edit(&path) {
+                self.restore_edit_index();
+                self.mode = Mode::View;
+                self.side_tab = SideTab::Ops;
+                cx.notify();
+                return;
+            }
             let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
             self.load_folder(&dir, cx);
             if let Some(i) = self.media.iter().position(|p| p == &path) {
@@ -316,7 +346,6 @@ impl Viewer {
             }
             self.mode = Mode::View;
             self.side_tab = SideTab::Ops;
-            self.sidebar = true;
             self.show_current(cx);
         }
         cx.notify();
@@ -333,6 +362,7 @@ impl Viewer {
         self.index = 0;
         self.apply_view_order();
         self.queue_nearby_thumbs(cx);
+        self.reveal_folder(dir);
         self.status = format!("{} items", self.entries.len());
     }
 
@@ -343,6 +373,7 @@ impl Viewer {
         config::push_recent(&path);
         self.recents = config::load_recents();
         self.dirty = false;
+        self.edit_path = None;
         self.working = None;
         self.undo.clear();
         self.redo.clear();
@@ -564,10 +595,45 @@ impl Viewer {
         }
         self.slideshow = false;
         let n = self.media.len() as isize;
-        self.index = ((self.index as isize + delta).rem_euclid(n)) as usize;
+        let next = ((self.index as isize + delta).rem_euclid(n)) as usize;
+        self.jump_to(next, cx);
+    }
+
+    pub fn jump_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.media.is_empty() || index >= self.media.len() {
+            return;
+        }
+        if self.dirty && index != self.edit_index().unwrap_or(self.index) {
+            self.ask_unsaved(PendingLeave::Show(index), cx);
+            return;
+        }
+        if self.dirty && index == self.edit_index().unwrap_or(self.index) {
+            self.restore_edit_index();
+            self.mode = Mode::View;
+            self.side_tab = SideTab::Ops;
+            cx.notify();
+            return;
+        }
+        self.index = index;
         self.mode = Mode::View;
         self.side_tab = SideTab::Ops;
-        self.sidebar = true;
+        self.show_current(cx);
+        cx.notify();
+    }
+
+    pub fn enter_view(&mut self, cx: &mut Context<Self>) {
+        if self.media.is_empty() {
+            return;
+        }
+        if self.dirty {
+            self.restore_edit_index();
+            self.mode = Mode::View;
+            self.side_tab = SideTab::Ops;
+            cx.notify();
+            return;
+        }
+        self.mode = Mode::View;
+        self.side_tab = SideTab::Ops;
         self.show_current(cx);
         cx.notify();
     }
@@ -763,9 +829,13 @@ impl Viewer {
         self.slideshow = false;
         self.tool = Tool::None;
         self.side_tab = SideTab::Ops;
-        self.sidebar = true;
         self.menu = None;
-        if let Some(path) = self.current().map(|p| p.to_path_buf()) {
+        let path = self
+            .edit_path
+            .clone()
+            .or_else(|| self.current().map(|p| p.to_path_buf()));
+        if let Some(path) = path {
+            self.restore_edit_index();
             self.selected.clear();
             self.selected.insert(path.clone());
             self.select_anchor = Some(path);
@@ -774,6 +844,10 @@ impl Viewer {
     }
 
     pub fn go_start(&mut self, cx: &mut Context<Self>) {
+        if self.dirty {
+            self.ask_unsaved(PendingLeave::Start, cx);
+            return;
+        }
         self.mode = Mode::Start;
         self.slideshow = false;
         cx.notify();
@@ -781,6 +855,10 @@ impl Viewer {
 
     pub fn go_up(&mut self, cx: &mut Context<Self>) {
         if let Some(parent) = folder::parent(&self.folder) {
+            if self.dirty {
+                self.ask_unsaved(PendingLeave::Open(parent), cx);
+                return;
+            }
             self.load_folder(&parent, cx);
             self.mode = Mode::Browse;
             cx.notify();
@@ -794,15 +872,15 @@ impl Viewer {
         };
         self.menu = None;
         if entry.is_dir {
+            if self.dirty {
+                self.ask_unsaved(PendingLeave::Open(entry.path.clone()), cx);
+                return;
+            }
             self.load_folder(&entry.path, cx);
             self.mode = Mode::Browse;
-            self.sidebar = true;
         } else if let Some(i) = self.media.iter().position(|p| p == &entry.path) {
-            self.index = i;
-            self.mode = Mode::View;
-            self.side_tab = SideTab::Ops;
-            self.sidebar = true;
-            self.show_current(cx);
+            self.jump_to(i, cx);
+            return;
         }
         cx.notify();
     }
@@ -895,16 +973,22 @@ impl Viewer {
             }
         }
         self.working = Some(img);
-        self.dirty = true;
+        self.mark_dirty();
         self.refresh_info();
         cx.notify();
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+        if self.edit_path.is_none() {
+            self.edit_path = self.current().map(|p| p.to_path_buf());
+        }
     }
 
     pub fn start_crop(&mut self, cx: &mut Context<Self>) {
         self.tool = Tool::Crop;
         self.crop = Some((0.1, 0.1, 0.8, 0.8));
         self.mode = Mode::View;
-        self.sidebar = true;
         self.side_tab = SideTab::Ops;
         cx.notify();
     }
@@ -948,6 +1032,9 @@ impl Viewer {
             }
             self.commit_working(prev, cx);
             self.dirty = !self.undo.is_empty();
+            if !self.dirty {
+                self.edit_path = None;
+            }
         }
     }
 
@@ -961,7 +1048,11 @@ impl Viewer {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.current().map(|p| p.to_path_buf()) else {
+        let Some(path) = self
+            .edit_path
+            .clone()
+            .or_else(|| self.current().map(|p| p.to_path_buf()))
+        else {
             return;
         };
         let Some(img) = self.working.clone().or_else(|| self.current_dynamic()) else {
@@ -971,10 +1062,12 @@ impl Viewer {
         match edit::save(&painted, &path) {
             Ok(()) => {
                 self.dirty = false;
+                self.edit_path = None;
                 self.annos.clear();
                 self.working = None;
                 self.status = format!("Saved {}", path.display());
                 self.thumbs.remove(&path);
+                self.thumb_ready.remove(&path);
                 if let Ok(frame) = decode::frame_from_dynamic(painted) {
                     self.frames.insert(path, Arc::new(frame));
                 }
@@ -993,7 +1086,8 @@ impl Viewer {
         match edit::save(&painted, &dest) {
             Ok(()) => {
                 self.dirty = false;
-                self.open_path(&dest, cx);
+                self.edit_path = None;
+                self.open_path_now(&dest, cx);
             }
             Err(e) => self.status = format!("Save failed: {e}"),
         }
@@ -1039,11 +1133,20 @@ impl Viewer {
             cx.notify();
             return;
         }
+        if self
+            .edit_path
+            .as_ref()
+            .is_some_and(|path| paths.iter().any(|removed| removed == path) && !path.exists())
+        {
+            self.discard_edits();
+        }
         let folder = self.folder.clone();
         self.load_folder(&folder, cx);
         if stay_browse || self.media.is_empty() {
             self.mode = Mode::Browse;
-            self.sidebar = true;
+        } else if self.dirty {
+            self.restore_edit_index();
+            self.mode = Mode::View;
         } else {
             self.show_current(cx);
         }
@@ -1070,13 +1173,32 @@ impl Viewer {
             self.expanded.remove(&path);
             return;
         }
-        let kids = folder::list_dir(&path)
+        self.reveal_one(&path);
+    }
+
+    fn reveal_one(&mut self, path: &Path) {
+        let kids = folder::list_dir(path)
             .into_iter()
             .filter(|e| e.is_dir)
             .map(|e| e.path)
             .collect();
-        self.folder_children.insert(path.clone(), kids);
-        self.expanded.insert(path);
+        self.folder_children.insert(path.to_path_buf(), kids);
+        self.expanded.insert(path.to_path_buf());
+    }
+
+    pub fn reveal_folder(&mut self, path: &Path) {
+        let mut chain = Vec::new();
+        let mut current = path.to_path_buf();
+        loop {
+            chain.push(current.clone());
+            match current.parent() {
+                Some(parent) if parent != current => current = parent.to_path_buf(),
+                _ => break,
+            }
+        }
+        for folder in chain.into_iter().rev() {
+            self.reveal_one(&folder);
+        }
     }
 
     pub fn start_ticker(&mut self, cx: &mut Context<Self>) {
@@ -1085,7 +1207,11 @@ impl Viewer {
             let keep = this.update(cx, |this, cx| {
                 let mut dirty = false;
                 if this.slideshow && this.mode == Mode::View {
-                    if this.last_slide.elapsed() >= Duration::from_secs_f32(this.slideshow_secs.max(0.5)) {
+                    if this.dirty {
+                        this.slideshow = false;
+                        this.status = "Slideshow stopped because this picture has unsaved changes".into();
+                        dirty = true;
+                    } else if this.last_slide.elapsed() >= Duration::from_secs_f32(this.slideshow_secs.max(0.5)) {
                         this.last_slide = Instant::now();
                         if this.slideshow_random && !this.media.is_empty() {
                             this.index = (this.index + 1 + (this.media.len() / 3)) % this.media.len();
@@ -1258,8 +1384,95 @@ impl Viewer {
             DialogKind::SaveAs => {
                 self.save_as(PathBuf::from(d.a), cx);
             }
+            DialogKind::Unsaved => {
+                self.save(cx);
+                if !self.dirty {
+                    self.finish_leave(cx);
+                } else {
+                    self.dialog = Some(d);
+                }
+            }
         }
         cx.notify();
+    }
+
+    pub fn cancel_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.pending_leave = None;
+        cx.notify();
+    }
+
+    pub fn discard_unsaved(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.discard_edits();
+        self.finish_leave(cx);
+    }
+
+    fn finish_leave(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_leave.take() else {
+            cx.notify();
+            return;
+        };
+        match pending {
+            PendingLeave::Show(index) => self.jump_to(index, cx),
+            PendingLeave::Open(path) => self.open_path_now(&path, cx),
+            PendingLeave::Start => {
+                self.mode = Mode::Start;
+                self.slideshow = false;
+                cx.notify();
+            }
+        }
+    }
+
+    fn ask_unsaved(&mut self, pending: PendingLeave, cx: &mut Context<Self>) {
+        self.slideshow = false;
+        self.pending_leave = Some(pending);
+        self.dialog = Some(Dialog {
+            kind: DialogKind::Unsaved,
+            a: String::new(),
+            b: String::new(),
+            c: String::new(),
+        });
+        cx.notify();
+    }
+
+    fn discard_edits(&mut self) {
+        if let Some(path) = self
+            .edit_path
+            .clone()
+            .or_else(|| self.current().map(|p| p.to_path_buf()))
+        {
+            self.frames.remove(&path);
+            self.thumbs.remove(&path);
+            self.thumb_ready.remove(&path);
+            self.loading.remove(&path);
+        }
+        self.dirty = false;
+        self.edit_path = None;
+        self.working = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.annos.clear();
+        self.tool = Tool::None;
+        self.crop = None;
+    }
+
+    fn same_edit(&self, path: &Path) -> bool {
+        if let Some(edit) = self.edit_path.as_deref() {
+            return edit == path;
+        }
+        self.current() == Some(path)
+    }
+
+    fn edit_index(&self) -> Option<usize> {
+        let path = self.edit_path.as_ref()?;
+        self.media.iter().position(|p| p == path)
+    }
+
+    fn restore_edit_index(&mut self) {
+        if let Some(index) = self.edit_index() {
+            self.index = index;
+        }
     }
 
     pub fn save_as_dialog(&mut self, cx: &mut Context<Self>) {
@@ -1393,11 +1606,20 @@ impl Viewer {
                             };
                         }
                         if kind == Transfer::Move {
+                            if this
+                                .edit_path
+                                .as_ref()
+                                .is_some_and(|path| !path.exists())
+                            {
+                                this.discard_edits();
+                            }
                             let stay_browse = this.mode == Mode::Browse;
                             this.load_folder(&this.folder.clone(), cx);
                             if stay_browse || this.media.is_empty() {
                                 this.mode = Mode::Browse;
-                                this.sidebar = true;
+                            } else if this.dirty {
+                                this.restore_edit_index();
+                                this.mode = Mode::View;
                             } else {
                                 this.show_current(cx);
                             }

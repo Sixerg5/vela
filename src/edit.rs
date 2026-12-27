@@ -1,6 +1,9 @@
 //! Image operations used by Gwenview: rotate, mirror, flip, resize, crop, annotate.
 
 use image::{imageops, DynamicImage, GenericImageView, Rgba, RgbaImage};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -32,8 +35,44 @@ pub fn crop(img: &DynamicImage, x: u32, y: u32, w: u32, h: u32) -> DynamicImage 
     img.crop_imm(x, y, w, h)
 }
 
-pub fn save(img: &DynamicImage, path: &std::path::Path) -> anyhow::Result<()> {
-    img.save(path)?;
+pub fn save(img: &DynamicImage, path: &Path) -> anyhow::Result<()> {
+    let tmp = temp_save_path(path);
+    let result = write_then_replace(img, path, &tmp);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn temp_save_path(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("png");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(".vela-save-{}-{stamp}.{ext}", std::process::id()))
+}
+
+fn write_then_replace(img: &DynamicImage, path: &Path, tmp: &Path) -> anyhow::Result<()> {
+    img.save(tmp)?;
+    if let Ok(meta) = fs::metadata(path) {
+        fs::set_permissions(tmp, meta.permissions())?;
+    }
+    File::open(tmp)?.sync_all()?;
+    fs::rename(tmp, path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -190,4 +229,62 @@ fn glyph5x7(ch: char) -> [u8; 7] {
 
 pub fn blank_rgba(w: u32, h: u32) -> RgbaImage {
     RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn sample(color: [u8; 3]) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 8, Rgb(color)))
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vela-save-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn leftovers(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with(".vela-save-"))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn save_replaces_the_picture() {
+        let dir = scratch("replace");
+        let path = dir.join("shot.png");
+        sample([10, 20, 30]).save(&path).unwrap();
+        save(&sample([200, 10, 10]), &path).unwrap();
+        let loaded = image::open(&path).unwrap().to_rgb8();
+        assert_eq!(loaded.get_pixel(0, 0).0, [200, 10, 10]);
+        assert!(leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_leaves_the_original() {
+        let dir = scratch("fail");
+        let path = dir.join("orig.png");
+        sample([4, 5, 6]).save(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = save(&sample([9, 9, 9]), &path);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
