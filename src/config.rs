@@ -54,13 +54,43 @@ pub fn push_recent(path: &Path) {
     let _ = fs::write(dir.join("recent"), body);
 }
 
+fn launch_bin() -> Option<PathBuf> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        let path = PathBuf::from(appimage);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let text = exe.to_string_lossy();
+    // AppImage mounts live under /tmp/.mount_* and disappear when the app exits.
+    if text.contains("/.mount_") || text.starts_with("/tmp/.mount_") {
+        return None;
+    }
+    Some(exe)
+}
+
+fn quote_exec(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`'))
+    {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s.into_owned()
+    }
+}
+
 pub fn install_desktop_entry() {
     let dir = home_dir().join(".local/share/applications");
     let _ = fs::create_dir_all(&dir);
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vela"));
+    let Some(exe) = launch_bin() else {
+        return;
+    };
     let desktop = format!(
-        "[Desktop Entry]\nType=Application\nName={}\nComment=Fast image viewer\nExec={} %U\nIcon=vela\nTerminal=false\nCategories=Graphics;Viewer;\nMimeType=image/jpeg;image/png;image/webp;image/gif;image/bmp;image/tiff;image/heif;image/heic;image/avif;image/jxl;video/mp4;video/webm;inode/directory;\nStartupNotify=true\nStartupWMClass=vela\n",
+        "[Desktop Entry]\nType=Application\nName={}\nComment=Fast image viewer\nExec={} %U\nTryExec={}\nIcon=vela\nTerminal=false\nCategories=Graphics;Viewer;\nMimeType=image/jpeg;image/png;image/webp;image/gif;image/bmp;image/tiff;image/heif;image/heic;image/avif;image/jxl;video/mp4;video/webm;inode/directory;\nStartupNotify=true\nStartupWMClass=vela\n",
         brand::NAME,
+        quote_exec(&exe),
         exe.display()
     );
     let _ = fs::write(dir.join("vela.desktop"), desktop);
