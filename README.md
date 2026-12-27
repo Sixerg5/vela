@@ -1,9 +1,9 @@
 # Vela
 
-**Beta.** Vela is an early public build. Saving an edit overwrites the picture. Keep another copy of anything important.
-
 Vela is a fast image viewer for Linux, inspired by Gwenview, written in Rust with
 [GPUI](https://github.com/zed-industries/gpui).
+
+This is a beta release.
 
 License: MIT. See `LICENSE`.
 
