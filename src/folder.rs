@@ -239,3 +239,33 @@ pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
     }
     crumbs
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn lists_media_and_folders_in_natural_order() {
+        let dir = std::env::temp_dir().join(format!("vela-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("b-folder")).unwrap();
+        fs::write(dir.join("img10.jpg"), b"not-a-real-jpeg").unwrap();
+        fs::write(dir.join("img2.jpg"), b"not-a-real-jpeg").unwrap();
+        fs::write(dir.join(".hidden.jpg"), b"hidden").unwrap();
+        fs::write(dir.join("notes.txt"), b"skip").unwrap();
+
+        let entries = list_dir(&dir);
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["b-folder", "img2.jpg", "img10.jpg"]);
+        assert!(entries[0].is_dir);
+        assert!(entries[1].is_image);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn natural_sort_orders_numbered_names() {
+        assert_eq!(natural_cmp("img2.jpg", "img10.jpg"), Ordering::Less);
+        assert_eq!(natural_cmp("A.png", "a.png"), Ordering::Equal);
+    }
+}

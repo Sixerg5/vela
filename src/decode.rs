@@ -5,7 +5,7 @@ use gpui::{ImageFrame, RenderImage};
 use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, ImageReader, RgbaImage};
 use std::fs::File;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -132,8 +132,8 @@ pub fn load_dynamic(path: &Path) -> Result<DynamicImage> {
     if matches!(kind.as_str(), "heic" | "heif" | "avif" | "jxl") {
         return decode_with_ffmpeg(path).or_else(|_| decode_with_heif(path));
     }
-    if kind == "svg" {
-        return decode_with_ffmpeg(path);
+    if kind == "svg" || kind == "svgz" {
+        return decode_svg(path);
     }
     match decode_with_image(path) {
         Ok(img) => Ok(img),
@@ -152,13 +152,68 @@ fn decode_with_image(path: &Path) -> Result<DynamicImage> {
     Ok(img)
 }
 
+fn decode_svg(path: &Path) -> Result<DynamicImage> {
+    let data = std::fs::read(path)?;
+    let mut opt = resvg::usvg::Options::default();
+    opt.resources_dir = path.parent().map(|dir| dir.to_path_buf());
+    let font_resolver = resvg::usvg::FontdbResolver::system();
+    let resolvers = resvg::usvg::Resolvers {
+        font: &font_resolver,
+        ..resvg::usvg::Resolvers::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(&data, &opt, &resolvers)
+        .map_err(|err| anyhow::anyhow!("svg: {err}"))?;
+    let size = tree.size();
+    let max_edge = 8192.0;
+    let scale = (max_edge / size.width().max(size.height())).min(1.0);
+    let width = ((size.width() * scale).round() as u32).max(1);
+    let height = ((size.height() * scale).round() as u32).max(1);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| anyhow::anyhow!("svg is too large to rasterize"))?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let rgba = RgbaImage::from_raw(width, height, pixmap.take_demultiplied())
+        .ok_or_else(|| anyhow::anyhow!("svg raster is incomplete"))?;
+    Ok(DynamicImage::ImageRgba8(rgba))
+}
+
+/// Prefer a decoder shipped beside Vela, then the AppImage `usr/bin`, then PATH.
+pub fn tool_path(name: &str) -> PathBuf {
+    tool_path_from(
+        name,
+        std::env::var_os("APPDIR").map(PathBuf::from).as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+fn tool_path_from(name: &str, appdir: Option<&Path>, exe: Option<&Path>) -> PathBuf {
+    if let Some(exe) = exe {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    if let Some(dir) = appdir {
+        let candidate = dir.join("usr/bin").join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
 fn decode_with_heif(path: &Path) -> Result<DynamicImage> {
     let out = std::env::temp_dir().join(format!(
         "vela-{}-{}.png",
         std::process::id(),
         format!("{:x}", md5::compute(path.to_string_lossy().as_bytes()))
     ));
-    let status = Command::new("heif-convert")
+    let status = Command::new(tool_path("heif-convert"))
         .arg(path)
         .arg(&out)
         .stdout(Stdio::null())
@@ -174,7 +229,7 @@ fn decode_with_heif(path: &Path) -> Result<DynamicImage> {
 }
 
 pub fn decode_with_ffmpeg(path: &Path) -> Result<DynamicImage> {
-    let output = Command::new("ffmpeg")
+    let output = Command::new(tool_path("ffmpeg"))
         .args(["-v", "error", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
@@ -214,7 +269,7 @@ pub fn thumbnail_image(path: &Path, max: u32) -> Result<RgbaImage> {
 }
 
 pub fn video_frame(path: &Path, seconds: f32) -> Result<Frame> {
-    let output = Command::new("ffmpeg")
+    let output = Command::new(tool_path("ffmpeg"))
         .args(["-v", "error", "-ss", &format!("{seconds:.2}"), "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
@@ -228,7 +283,7 @@ pub fn video_frame(path: &Path, seconds: f32) -> Result<Frame> {
 }
 
 pub fn probe_duration(path: &Path) -> f32 {
-    let output = Command::new("ffprobe")
+    let output = Command::new(tool_path("ffprobe"))
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
         .arg(path)
         .output();
@@ -244,4 +299,63 @@ pub fn png_bytes(img: &RgbaImage) -> Result<Vec<u8>> {
     let mut buf = Cursor::new(Vec::new());
     DynamicImage::ImageRgba8(img.clone()).write_to(&mut buf, image::ImageFormat::Png)?;
     Ok(buf.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+    use std::fs;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vela-decode-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn loads_a_png() {
+        let dir = scratch("png");
+        let path = dir.join("shot.png");
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 3, Rgb([9, 8, 7])))
+            .save(&path)
+            .unwrap();
+        let img = load_dynamic(&path).unwrap();
+        assert_eq!(img.dimensions(), (4, 3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rasterizes_svg_without_ffmpeg() {
+        let dir = scratch("svg");
+        let path = dir.join("mark.svg");
+        fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="6" height="4"><rect width="6" height="4" fill="#336699"/></svg>"##,
+        )
+        .unwrap();
+        let img = load_dynamic(&path).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (6, 4));
+        assert_eq!(img.get_pixel(0, 0).0, [0x33, 0x66, 0x99, 255]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_tool_beats_path() {
+        let dir = scratch("tool");
+        let exe = dir.join("vela");
+        let ffmpeg = dir.join("ffmpeg");
+        fs::write(&exe, b"vela").unwrap();
+        fs::write(&ffmpeg, b"ffmpeg").unwrap();
+        assert_eq!(
+            tool_path_from("ffmpeg", None, Some(&exe)),
+            ffmpeg
+        );
+        assert_eq!(
+            tool_path_from("ffmpeg", None, Some(Path::new("/no/such/vela"))),
+            PathBuf::from("ffmpeg")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

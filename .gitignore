@@ -3,3 +3,5 @@ dist/
 .claude/
 .cursor/
 *.AppImage
+packaging/flatpak/vendor/
+.flatpak-builder/

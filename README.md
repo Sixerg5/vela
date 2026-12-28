@@ -3,9 +3,10 @@
 Vela is a fast image viewer for Linux, inspired by Gwenview, written in Rust with
 [GPUI](https://github.com/zed-industries/gpui).
 
-This is a beta release.
+This is beta 0.1.1.
 
-License: MIT. See `LICENSE`.
+License: MIT. See `LICENSE`. The AppImage also ships FFmpeg under the GPL; see
+the FFmpeg license inside the AppImage.
 
 ## Get the Beta
 
@@ -19,13 +20,26 @@ chmod +x vela-x86_64-beta.AppImage
 ./vela-x86_64-beta.AppImage ~/Pictures
 ```
 
-The AppImage needs the host Vulkan, Wayland or X11, fontconfig, and xkbcommon libraries. HEIC, AVIF, JPEG XL, and video frames need `ffmpeg`. HEIC can also use `heif-convert`.
+The AppImage includes its own `ffmpeg` and `ffprobe` for HEIC, AVIF, JPEG XL,
+and video frames. SVG is rasterized inside Vela. The AppImage still needs the
+host Vulkan, Wayland or X11, fontconfig, and xkbcommon libraries.
 
 From source:
 
 ```bash
-cargo run --release -- ~/Pictures
+cargo run --release --locked -- ~/Pictures
 ```
+
+A source build uses the host `ffmpeg` when HEIC, AVIF, JPEG XL, or video frames
+need it. The vendored GPUI trees live in `third_party/`.
+
+## Support boundary
+
+Vela is supported as an x86_64 Linux AppImage. The release freezes the Rust
+toolchain, `Cargo.lock`, the vendored GPUI revision, and the bundled FFmpeg 9.1
+build. A later rebuild can still be required if Vulkan, the kernel graphics
+ABI, or the host Wayland/X11 stack moves. That host graphics layer is outside
+what the AppImage can freeze.
 
 ## Report a bug
 

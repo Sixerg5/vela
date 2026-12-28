@@ -248,6 +248,17 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn crop_keeps_the_requested_pixels() {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(6, 4, |x, y| {
+            Rgb([x as u8, y as u8, 0])
+        }));
+        let cropped = crop(&img, 2, 1, 3, 2).to_rgb8();
+        assert_eq!(cropped.dimensions(), (3, 2));
+        assert_eq!(cropped.get_pixel(0, 0).0, [2, 1, 0]);
+        assert_eq!(cropped.get_pixel(2, 1).0, [4, 2, 0]);
+    }
+
     fn leftovers(dir: &Path) -> Vec<PathBuf> {
         fs::read_dir(dir)
             .unwrap()

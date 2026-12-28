@@ -92,7 +92,19 @@ fn quote_exec(path: &Path) -> String {
 }
 
 pub fn install_desktop_entry() {
+    // Flatpak exports its own desktop file. Writing the host launcher here
+    // would point Exec at /app/bin/vela, which disappears outside the sandbox.
+    if std::env::var_os("FLATPAK_ID").is_some() {
+        return;
+    }
     let dir = home_dir().join(".local/share/applications");
+    // A Flatpak install already provides the menu entry. A second vela.desktop
+    // would show up as another Vela.
+    if flatpak_desktop_installed() {
+        let _ = fs::remove_file(dir.join("vela.desktop"));
+        let _ = fs::remove_file(dir.join("gwenview-rs.desktop"));
+        return;
+    }
     let _ = fs::create_dir_all(&dir);
     let Some(exe) = launch_bin() else {
         return;
@@ -105,6 +117,17 @@ pub fn install_desktop_entry() {
     );
     let _ = fs::write(dir.join("vela.desktop"), desktop);
     let _ = fs::remove_file(dir.join("gwenview-rs.desktop"));
+}
+
+fn flatpak_desktop_installed() -> bool {
+    let name = "io.github.Sixerg5.Vela.desktop";
+    home_dir()
+        .join(".local/share/flatpak/exports/share/applications")
+        .join(name)
+        .exists()
+        || Path::new("/var/lib/flatpak/exports/share/applications")
+            .join(name)
+            .exists()
 }
 
 #[cfg(test)]

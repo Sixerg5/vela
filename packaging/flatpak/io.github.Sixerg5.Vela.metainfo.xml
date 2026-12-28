@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.Sixerg5.Vela</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Vela</name>
+  <summary>Fast image viewer inspired by Gwenview</summary>
+  <description>
+    <p>
+      Vela is a fast image viewer for Linux, inspired by Gwenview.
+      It browses folders, shows pictures, and includes rotate, crop, resize, and annotate.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.Sixerg5.Vela.desktop</launchable>
+  <url type="homepage">https://github.com/Sixerg5/vela</url>
+  <url type="bugtracker">https://github.com/Sixerg5/vela/issues</url>
+  <releases>
+    <release version="0.1.1-beta" date="2026-12-28"/>
+    <release version="0.1.0-beta" date="2026-12-27"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>
